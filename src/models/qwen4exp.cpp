@@ -3287,14 +3287,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         pool_cells = ggml_cast(ctx0, ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, cells, dummy), live), dummy), GGML_TYPE_I32);
     }
     ggml_tensor * pooled = nullptr;
-    static const bool lid_gather_off = [] {
-        const char * e = std::getenv("GGML_CUDA_LID_GATHER");
-        const char * df = std::getenv("GGML_CUDA_DISABLE_FUSION");
-        return (e && std::atoi(e) == 0) || (df && std::atoi(df) != 0);
-    }();
-    const bool rot_needs_q8_tensor =
-            mctx_hyb->has_pool_q8_rot() &&
-            (lid_gather_off || cparams.cb_eval != nullptr || mctx_hyb->get_n_stream() > 1);
+    // the Q8_0 DP4A kernels are the fast path for a rotated pool and the CUDA gather fusion can
+    // decline any graph shape, so always materialize Q8_0 gathered rows when the pool is rotated
+    const bool rot_needs_q8_tensor = mctx_hyb->has_pool_q8_rot();
     const bool direct_q8_gather =
             mctx_hyb->has_pool_q8() &&
             (n_tokens >= 8 || rot_needs_q8_tensor) &&

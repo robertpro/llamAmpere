@@ -45075,6 +45075,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_Q8_0, true));
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_Q8_0, true));
+    // rotated pool with widened F32 or F16 pool rows: the Q8_0 fast path declines and the generic
+    // paths must transform the queries like the CPU reference (they used to abort)
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129, 17, 2, 2, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 129,  3, 1, 1, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, 5, 2, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1001, 5, 2, 2, GGML_TYPE_F16));
     test_cases.emplace_back(new test_lightning_indexer_rmask(128, 4, 1001, 3, 2, 2, GGML_TYPE_F16));

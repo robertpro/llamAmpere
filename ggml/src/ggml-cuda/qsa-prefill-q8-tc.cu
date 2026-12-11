@@ -53,10 +53,6 @@ bool ggml_cuda_qsa_q8_tc_enabled() {
 
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 
-bool ggml_cuda_qsa_q8_tc_supports_rot(int, const ggml_tensor *) {
-    return false;
-}
-
 bool ggml_cuda_qsa_prefill_q8_tc_try(ggml_backend_cuda_context &, ggml_tensor *) {
     return false;
 }
@@ -1208,74 +1204,6 @@ bool ggml_cuda_qsa_decode_q8_dp4a_try(
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
-}
-
-bool ggml_cuda_qsa_q8_tc_supports_rot(const int device, const ggml_tensor * dst) {
-    if (!ggml_cuda_qsa_q8_tc_enabled() || dst == nullptr) {
-        return false;
-    }
-    const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc)) {
-        return false;
-    }
-    const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
-    const ggml_tensor * w = dst->src[2];
-    const ggml_tensor * m = dst->src[3];
-    if (!q || !k || !w || !m || dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (q->ne[0] != 128 || q->ne[1] != 4 || q->ne[2] < 1 || q->ne[3] <= 0) {
-        return false;
-    }
-    const bool mrange = m->type == GGML_TYPE_I32;
-    if (!mrange && m->type != GGML_TYPE_F16) {
-        return false;
-    }
-    if (mrange && m->ne[0] != 2) {
-        return false;
-    }
-    const int64_t n_batch = q->ne[2];
-    if (n_batch >= 8) {
-        static const int exact_mode = [] {
-            const char * v = std::getenv("GGML_CUDA_LID_EXACT");
-            return v != nullptr ? std::atoi(v) : 0;
-        }();
-        return ampere_mma_available(cc) && exact_mode != 2 && k->type == GGML_TYPE_Q8_0 &&
-               ((k->nb[2] | k->nb[3]) & 3u) == 0u;
-    }
-    static const int lid_rows = [] {
-        const char * v = std::getenv("GGML_CUDA_LID_ROWS");
-        return v != nullptr ? std::atoi(v) : 1;
-    }();
-    static const int lid_multi = [] {
-        const char * v = std::getenv("GGML_CUDA_LID_MULTI");
-        return v != nullptr ? std::atoi(v) : 0;
-    }();
-    if (lid_rows != 1 || (lid_multi == 2 && n_batch > 1)) {
-        return false;
-    }
-    if (k->type == GGML_TYPE_Q8_0) {
-        return ((k->nb[2] | k->nb[3]) & 3u) == 0u;
-    }
-    // Decode direct-gather: k is F32 RESHAPE(GET_ROWS(Q8_0 pool, cells)) and lid_gather skips GET_ROWS.
-    static const bool lid_gather_on = [] {
-        const char * e  = std::getenv("GGML_CUDA_LID_GATHER");
-        const char * df = std::getenv("GGML_CUDA_DISABLE_FUSION");
-        return (e == nullptr || std::atoi(e) != 0) && (df == nullptr || std::atoi(df) == 0);
-    }();
-    if (!lid_gather_on || k->type != GGML_TYPE_F32 || q->ne[3] != 1) {
-        return false;
-    }
-    const ggml_tensor * t = k;
-    for (int hop = 0; hop < 2 && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW); ++hop) {
-        if (t->src[0] == nullptr || t->view_src == nullptr || t->view_offs != 0) {
-            return false;
-        }
-        t = t->src[0];
-    }
-    return t->op == GGML_OP_GET_ROWS && t->src[0] != nullptr && t->src[0]->type == GGML_TYPE_Q8_0 &&
-           (t->src[0]->nb[1] & 3u) == 0u;
 }
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

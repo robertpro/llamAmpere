@@ -2054,6 +2054,52 @@ static void lightning_indexer_launch_vec(
     }
 }
 
+// WHT-128 of one q head row per thread: the sequential butterfly of ggml_qsa_wht128_f32 in
+// ggml-cpu/ops.cpp with its 1/sqrt(128) scale. The output keeps q's strided layout so the
+// launchers can keep using the original query strides on it.
+__global__ static void lightning_indexer_wht128_q_kernel(
+        const float * q, float * dst, int64_t n_row, int64_t nh, int64_t nt,
+        size_t s1, size_t s2, size_t s3) {
+    const int64_t r = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (r >= n_row) {
+        return;
+    }
+    const size_t off = (r % nh)*s1 + ((r / nh) % nt)*s2 + (r / (nh*nt))*s3;
+    float x[128];
+    for (int i = 0; i < 128; ++i) {
+        x[i] = q[off + i];
+    }
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += 2*len) {
+            for (int j = 0; j < len; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + len];
+                x[i + j]       = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+    constexpr float inv_sqrt128 = 0.08838834764831844f;
+    for (int i = 0; i < 128; ++i) {
+        dst[off + i] = x[i]*inv_sqrt128;
+    }
+}
+
+// fallback for a WHT-128 rotated indexer whose Q8_0 fast path declined: the generic kernels score
+// raw keys, so transform a device copy of the queries the way the CPU reference does and return it
+// (the pooled keys are stored already rotated). q holds n_embd x n_head x n_batch x n_stream floats.
+// Device-only on purpose: the dispatcher also runs while a CUDA graph is being captured.
+static const float * lightning_indexer_wht_q(ggml_backend_cuda_context & ctx, const ggml_tensor * q, ggml_cuda_pool_alloc<char> & tmp) {
+    const size_t n_bytes = (size_t) q->nb[3]*(q->ne[3] - 1) + (size_t) q->nb[2]*(q->ne[2] - 1) + (size_t) q->nb[1]*(q->ne[1] - 1) + (size_t) q->nb[0]*q->ne[0];
+    tmp.alloc(n_bytes);
+    const int64_t n_row = q->ne[1]*q->ne[2]*q->ne[3];
+    const int32_t n_block = (int32_t) ((n_row + 255)/256);
+    lightning_indexer_wht128_q_kernel<<<n_block, 256, 0, ctx.stream()>>>(
+        (const float *) q->data, (float *) tmp.get(), n_row, q->ne[1], q->ne[2],
+        q->nb[1]/sizeof(float), q->nb[2]/sizeof(float), q->nb[3]/sizeof(float));
+    return (const float *) tmp.get();
+}
+
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -2221,9 +2267,12 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if ((n_embd == 128 || n_embd == 256) && (n_head == 4 || n_head == 16) && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
+        // a WHT-128 rotated indexer scored on raw keys needs its queries transformed first; the
+        // Q4P_MU / LID_WMMA / Wave 2B TC / split16 / exact paths do not rotate, so they stay unrotated-only
+        const bool wht_rot = (dst->op_params[0] & 1) != 0 && n_embd == 128;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
         // [Q4P_MU] opt-in direct-gather, range-aware exact multi-user lightning indexer (GGML_CUDA_Q4P_MU=1).
-        if (ggml_cuda_q4p_mu_enabled()) {
+        if (!wht_rot && ggml_cuda_q4p_mu_enabled()) {
             ggml_backend_cuda_context::lid_gather_entry * gather_e = nullptr;
             for (auto & e : ctx.lid_gathers) {
                 if (e.lid == dst) {
@@ -2240,7 +2289,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             const char * value = getenv("GGML_CUDA_LID_WMMA");
             return value != nullptr && value[0] == '1';
         }();
-        if (use_prefill && n_embd == 128 && n_head == 4 && n_batch >= 8 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
+        if (!wht_rot && use_prefill && n_embd == 128 && n_head == 4 && n_batch >= 8 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
             const dim3 block(WARP_SIZE, 8);
             const dim3 grid(n_kv / 64 + (n_kv % 64 != 0), n_batch / 8 + (n_batch % 8 != 0), n_stream);
             lightning_indexer_kernel_prefill<<<grid, block, 0, ctx.stream()>>>(
@@ -2281,14 +2330,13 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (k->type == GGML_TYPE_Q8_0 && exact_mode != 2 && ggml_cuda_qsa_prefill_q8_tc_try(ctx, dst)) {
             return;
         }
-        GGML_ASSERT((dst->op_params[0] & 1) == 0 && "WHT-128 rotated QSA indexer requires Q8_0 TC prefill path");
         // Prefer Wave 2B 64x64 cp.async TC prefill indexer unless user explicitly forced LID_SPLIT16 or
         // diagnostic LID_EXACT=2 bit-compare (llama-moe-arena auto-sets LID_EXACT=1 at model load, which
         // must not silently disable Wave 2B TC QSA prefill on F16 compact pools).
-        if (!(split16_explicit && split16_mode > 0) && exact_mode != 2 && ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
+        if (!wht_rot && !(split16_explicit && split16_mode > 0) && exact_mode != 2 && ggml_cuda_qsa_prefill_tc_indexer_try(ctx, dst)) {
             return;
         }
-        if (split16_mode > 0 && n_embd == 128 && n_head == 4 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc)) {
+        if (!wht_rot && split16_mode > 0 && n_embd == 128 && n_head == 4 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc) && ampere_mma_available(cc)) {
             const dim3 grid_x((n_kv + LIX_KEYS - 1) / LIX_KEYS, (n_batch + LIX_TOKENS - 1) / LIX_TOKENS, n_stream);
             lightning_indexer_kernel_split16<<<grid_x, 256, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, dst_d, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3,
@@ -2319,7 +2367,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             }
             return;
         }
-        if (exact_mode > 0 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc)) {
+        if (!wht_rot && exact_mode > 0 && k->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_NVIDIA(cc)) {
             const int lix_tokens = (n_head == 16) ? 8 : 32;
             const dim3 grid_x((n_kv + LIX_KEYS - 1) / LIX_KEYS, (n_batch + lix_tokens - 1) / lix_tokens, n_stream);
             ggml_cuda_pool_alloc<char> ref(ctx.pool());
@@ -2387,14 +2435,16 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
+        ggml_cuda_pool_alloc<char> wht_tmp(ctx.pool());
+        const float * q_use = wht_rot ? lightning_indexer_wht_q(ctx, q, wht_tmp) : q_d;
         if (n_embd == 128 && n_head == 4) {
-            lightning_indexer_launch_tile<128, 4>(ctx, k, q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
+            lightning_indexer_launch_tile<128, 4>(ctx, k, q_use, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
         } else if (n_embd == 128 && n_head == 16) {
-            lightning_indexer_launch_tile<128, 16>(ctx, k, q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
+            lightning_indexer_launch_tile<128, 16>(ctx, k, q_use, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
         } else if (n_embd == 256 && n_head == 4) {
-            lightning_indexer_launch_tile<256, 4>(ctx, k, q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
+            lightning_indexer_launch_tile<256, 4>(ctx, k, q_use, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
         } else {
-            lightning_indexer_launch_tile<256, 16>(ctx, k, q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
+            lightning_indexer_launch_tile<256, 16>(ctx, k, q_use, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange);
         }
     } else if ((n_embd == 128 || n_embd == 256) && (n_head == 4 || n_head == 16)) {
         // a batch smaller than a token tile, use rows/vec kernel
@@ -2435,6 +2485,11 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             (eff_k_type == GGML_TYPE_F32 || eff_k_type == GGML_TYPE_F16 ||
              eff_k_type == GGML_TYPE_BF16 || eff_k_type == GGML_TYPE_Q8_0);
         ggml_cuda_pool_alloc<char> lid_ref(ctx.pool());
+        // a WHT-128 rotated indexer scored on raw keys needs its queries transformed first (the
+        // Q8_0 DP4A path above rotates inside the kernel; the rows/vec fallbacks below do not)
+        const bool wht_rot = (dst->op_params[0] & 1) != 0 && n_embd == 128;
+        ggml_cuda_pool_alloc<char> wht_tmp(ctx.pool());
+        const float * q_wht = nullptr;
         if ((multi && lid_multi == 2) || (use_rows && lid_rows == 2)) {
             lid_ref.alloc(ggml_nbytes(dst));
         }
@@ -2457,15 +2512,18 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                         ggml_cuda_qsa_decode_q8_dp4a_try(ctx, dst, kp, ks, kz, kr, rows_skip_dead)) {
                     continue;
                 }
-                GGML_ASSERT((dst->op_params[0] & 1) == 0 && "WHT-128 rotated QSA indexer requires Q8_0 DP4A decode path");
+                if (wht_rot && q_wht == nullptr) {
+                    q_wht = lightning_indexer_wht_q(ctx, q, wht_tmp);
+                }
+                const float * q_use = wht_rot ? q_wht : q_d;
                 if (n_embd == 128 && n_head == 4) {
-                    lightning_indexer_launch_rows<128, 4>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
+                    lightning_indexer_launch_rows<128, 4>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
                 } else if (n_embd == 128 && n_head == 16) {
-                    lightning_indexer_launch_rows<128, 16>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
+                    lightning_indexer_launch_rows<128, 16>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
                 } else if (n_embd == 256 && n_head == 4) {
-                    lightning_indexer_launch_rows<256, 4>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
+                    lightning_indexer_launch_rows<256, 4>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
                 } else {
-                    lightning_indexer_launch_rows<256, 16>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
+                    lightning_indexer_launch_rows<256, 16>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb3, nbq1, nbq2, nbq3, ks, kz, nbw1, nbw3, nbm1, nbm3, nem3, mrange, rows_skip_dead, kr);
                 }
                 continue;
             }
@@ -2481,15 +2539,18 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 GGML_ASSERT(!gather_e->used && n_stream == 1);
                 gather_e->used = true;
             }
-            GGML_ASSERT((dst->op_params[0] & 1) == 0 && "WHT-128 rotated QSA indexer requires Q8_0 DP4A decode path");
+            if (wht_rot && q_wht == nullptr) {
+                q_wht = lightning_indexer_wht_q(ctx, q, wht_tmp);
+            }
+            const float * q_use = wht_rot ? q_wht : q_d;
             if (n_embd == 128 && n_head == 4) {
-                lightning_indexer_launch_vec<128, 4>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
+                lightning_indexer_launch_vec<128, 4>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
             } else if (n_embd == 128 && n_head == 16) {
-                lightning_indexer_launch_vec<128, 16>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
+                lightning_indexer_launch_vec<128, 16>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
             } else if (n_embd == 256 && n_head == 4) {
-                lightning_indexer_launch_vec<256, 4>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
+                lightning_indexer_launch_vec<256, 4>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
             } else {
-                lightning_indexer_launch_vec<256, 16>(ctx, eff_k_type, q_d, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
+                lightning_indexer_launch_vec<256, 16>(ctx, eff_k_type, q_use, kp, w_d, m_d, out, n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3, ks0, ks, kz, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, mrange, kr, grid, block);
             }
         }
 
@@ -2519,11 +2580,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 }
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
-    if ((dst->op_params[0] & 1) != 0) {
-        if (!ggml_cuda_qsa_q8_tc_supports_rot(device, dst)) {
-            return false;
-        }
-    }
+    GGML_UNUSED(device);
 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -2550,6 +2607,13 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
             return false;
         }
     } else {
+        return false;
+    }
+
+    // the WHT-128 fallback rotates the queries only for 128-dim heads; the 128x64 and 128x32
+    // wmma/mma kernels do not rotate, so keep those shapes on the CPU (the flag is inert for
+    // 256-dim heads there and here, matching the CPU reference)
+    if ((dst->op_params[0] & 1) != 0 && neq0 == 128 && (neq1 == 64 || neq1 == 32)) {
         return false;
     }
 

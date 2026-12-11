@@ -10,9 +10,6 @@
 
 bool ggml_cuda_qsa_q8_tc_enabled();
 
-// Returns true iff the CUDA Q8_0 TC/DP4A path can safely execute a WHT-128 rotated LIGHTNING_INDEXER op (op_params[0] & 1).
-bool ggml_cuda_qsa_q8_tc_supports_rot(int device, const ggml_tensor * dst);
-
 // Ampere m16n8k32.s8 Tensor-Core prefill indexer for (n_embd=128, n_head=4, k->type=Q8_0, n_batch>=8).
 // Returns true if handled; false falls through to existing lightning-indexer dispatch untouched.
 bool ggml_cuda_qsa_prefill_q8_tc_try(
